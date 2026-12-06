@@ -31,21 +31,15 @@ class NetnsTests(unittest.TestCase):
         self.assertNotIn(("127.0.0.1", 54321), pairs)   # not LISTEN
 
     def test_a_gpu_service_gets_the_endpoint(self):
-        import macpm.serviceregistry as module
-
-        original_ports = module._candidate_ports
-        original_identity = module._api_identity
-        module._candidate_ports = lambda pid: [("172.0.0.81", 30000)]
-        module._api_identity = lambda host, port: (True, "Qwen3.8-27B-FP8", "sglang")
-        try:
-            registry = ServiceRegistry(process_source=lambda: [],
-                                       prober=lambda host, port: True)
-            service = Service("sglang", "prometheus", "127.0.0.1", 0,
-                              "Qwen3.8-27B-FP8", (42,), source="gpu")
-            registry._fill_endpoint(service)
-        finally:
-            module._candidate_ports = original_ports
-            module._api_identity = original_identity
+        registry = ServiceRegistry(
+            process_source=lambda: [],
+            prober=lambda host, port: True,
+            listeners=lambda pid: [("172.0.0.81", 30000)],
+            identity=lambda host, port: (True, "Qwen3.8-27B-FP8", "sglang"),
+        )
+        service = Service("sglang", "prometheus", "127.0.0.1", 0,
+                          "Qwen3.8-27B-FP8", (42,), source="gpu")
+        registry._fill_endpoint(service)
 
         self.assertEqual((service.host, service.port), ("172.0.0.81", 30000))
         self.assertEqual(service.backend, "sglang")     # owned_by wins

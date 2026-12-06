@@ -1,9 +1,13 @@
 """Service discovery sees command lines and a TCP probe, never HTTP."""
 
+import os
+import socket
 import unittest
 
 from macpm.serviceregistry import (
     ServiceRegistry,
+    _host_listeners,
+    _normalise_ip,
     identify,
     parse_endpoint,
     parse_model,
@@ -22,6 +26,20 @@ OLLAMA = ["/Applications/Ollama.app/Contents/MacOS/ollama", "serve"]
 OMLX = ["/Users/x/.omlx/bin/omlx", "serve", "--model-dir", "/models"]
 SPLASH = ["/opt/homebrew/bin/splash", "serve",
           "--model", "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M", "--port", "8099"]
+
+# The Splash desktop app, as macOS reports it: the bundle launcher first (no
+# ``--model`` at all), the python server second, the engine last.
+SPLASH_APP = ["/Applications/Splash.app/Contents/MacOS/Splash"]
+SPLASH_SERVER = [
+    "/Applications/Splash.app/Contents/Resources/splash/python/bin/python3",
+    "-u", "-P", "-m", "server.server",
+    "/Users/x/Library/Application Support/Splash/models/unsloth/Qwen4-35B-A3B-GGUF",
+    "--model", "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", "--port", "8000",
+]
+SPLASH_ENGINE = [
+    "/Applications/Splash.app/Contents/Resources/splash/engine/splash",
+    "serve-native", "/models/.resolved/x.gguf", "auto",
+]
 
 
 class IdentifyTests(unittest.TestCase):
@@ -163,6 +181,83 @@ class RegistryTests(unittest.TestCase):
 
         self.assertEqual(first.identity, second.identity)
         self.assertNotEqual(first.pids, second.pids)
+
+    def test_a_launcher_without_a_model_does_not_hide_its_server(self):
+        """macOS has no /proc/<pid>/ns/net, so each process is its own entry;
+        the bundle launcher is seen first and carries no ``--model``."""
+        import macpm.serviceregistry as module
+
+        original = module._pod_key
+        module._pod_key = lambda pid: "pid:%d" % pid
+        try:
+            registry = self.make([(10, SPLASH_APP), (11, SPLASH_SERVER),
+                                  (12, SPLASH_ENGINE)])
+            services = registry.discover(force=True)
+        finally:
+            module._pod_key = original
+
+        self.assertEqual(len(services), 1)
+        self.assertEqual(services[0].model, "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M")
+        self.assertEqual(services[0].pids, (10, 11, 12))
+
+    def test_the_api_names_a_service_without_a_model_flag(self):
+        import macpm.serviceregistry as module
+
+        original = module.netns_address
+        module.netns_address = lambda pid: ""
+        try:
+            registry = ServiceRegistry(
+                process_source=source((10, SPLASH_APP)),
+                prober=lambda host, port: True,
+                listeners=lambda pid: [("0.0.0.0", 8000)],
+                identity=lambda host, port: (
+                    True, "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", "splash"),
+            )
+            service = registry.discover(force=True)[0]
+        finally:
+            module.netns_address = original
+
+        self.assertEqual(service.endpoint, "127.0.0.1:8000")
+        self.assertEqual(service.model, "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M")
+        self.assertEqual(service.backend, "splash")
+
+
+class ListenerTests(unittest.TestCase):
+    def setUp(self):
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(1)
+        self.port = self.listener.getsockname()[1]
+
+    def tearDown(self):
+        self.listener.close()
+
+    def test_sockets_are_found_without_proc(self):
+        """The macOS fallback: psutil reports this process' own listener."""
+        self.assertIn(("127.0.0.1", self.port), _host_listeners(os.getpid()))
+
+    def test_the_host_table_is_used_when_proc_is_absent(self):
+        import macpm.serviceregistry as module
+
+        original = module.PROC
+        module.PROC = "/nonexistent/proc"       # macOS and the BSDs
+        try:
+            pairs = module._listening_ports(os.getpid())
+        finally:
+            module.PROC = original
+
+        self.assertIn(("127.0.0.1", self.port), pairs)
+
+    def test_a_pid_we_cannot_read_has_no_listeners(self):
+        self.assertEqual(_host_listeners(0), [])
+
+    def test_ipv6_and_wildcard_addresses_are_normalised(self):
+        self.assertEqual(_normalise_ip("0.0.0.0"), "0.0.0.0")
+        self.assertEqual(_normalise_ip("::"), "0.0.0.0")
+        self.assertEqual(_normalise_ip("::1"), "127.0.0.1")
+        self.assertEqual(_normalise_ip("127.0.0.1"), "127.0.0.1")
+        self.assertEqual(_normalise_ip("fe80::1"), "")     # needs brackets
+        self.assertEqual(_normalise_ip(""), "0.0.0.0")
 
 
 if __name__ == "__main__":

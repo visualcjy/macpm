@@ -37,23 +37,20 @@ GPU = [
 
 class RealFixtureTests(unittest.TestCase):
     def setUp(self):
-        self.saved = (module._pod_key, module._candidate_ports,
-                      module.netns_address, module._api_identity)
+        self.saved = (module._pod_key, module.netns_address)
         module._pod_key = lambda pid: NETNS.get(pid, "pid:%d" % pid)
-        module._candidate_ports = lambda pid: PORTS[NETNS[pid]]
         module.netns_address = lambda pid: ADDRESS[NETNS[pid]]
-        module._api_identity = (lambda host, port: IDENTITY.get(
-            (host, port), (False, "", "")))
         self.registry = ServiceRegistry(
             process_source=lambda: list(PROCESSES),
             prober=lambda host, port: True,
             gpu_source=lambda: list(GPU),
             validate_api=True,
+            listeners=lambda pid: PORTS[NETNS[pid]],
+            identity=lambda host, port: IDENTITY.get((host, port), (False, "", "")),
         )
 
     def tearDown(self):
-        (module._pod_key, module._candidate_ports,
-         module.netns_address, module._api_identity) = self.saved
+        module._pod_key, module.netns_address = self.saved
 
     def test_three_services_not_five_rows(self):
         services = self.registry.discover(force=True)

@@ -110,6 +110,13 @@ def _basename_model(path: str) -> str:
     return base or "-"
 
 
+def _prefer_named(current: str, candidate: str) -> str:
+    """Keep the first real model name; ``"-"`` is only a placeholder."""
+    if current and current != "-":
+        return current
+    return candidate or current
+
+
 def identify(argv: list) -> Optional[Backend]:
     """Backend named by one command line, or ``None``."""
     if not argv:
@@ -196,10 +203,12 @@ def parse_endpoint(text: str) -> Optional[tuple]:
 
 
 class ServiceRegistry:
-    """Cached, HTTP-free service discovery.
+    """Cached service discovery that only names what a socket or API proves.
 
-    ``process_source`` returns ``[(pid, argv), ...]``; ``prober`` decides
-    whether ``host:port`` is listening.  Both are injectable for tests.
+    ``process_source`` returns ``[(pid, argv), ...]``, ``prober`` decides
+    whether ``host:port`` is listening, ``listeners`` lists a process' own
+    listening sockets and ``identity`` reads ``/v1/models``.  All four are
+    injectable for tests.
     """
 
     def __init__(
@@ -213,6 +222,8 @@ class ServiceRegistry:
         gpu_source: Optional[Callable[[], list]] = None,
         validate_api: bool = False,
         api_probe: Optional[Callable[[str, int], bool]] = None,
+        listeners: Optional[Callable[[int], list]] = None,
+        identity: Optional[Callable[[str, int], tuple]] = None,
     ):
         self.clock = clock
         self.ttl = max(0.0, float(ttl))
@@ -223,6 +234,8 @@ class ServiceRegistry:
         self._gpu_source = gpu_source
         self.validate_api = validate_api
         self._api_probe = api_probe or _api_probe
+        self._listeners = listeners or _listening_ports
+        self._identity = identity or _api_identity
         self._endpoints: dict = {}
         self._services: list = []
         self._cached_at = -1e9
@@ -254,9 +267,9 @@ class ServiceRegistry:
                 service.family = _BY_KEY[backend].family
             return
         for pid in service.pids:
-            for ip, port in _candidate_ports(pid):
+            for ip, port in _candidate_ports(pid, self._listeners):
                 host = ip if ip != "0.0.0.0" else (netns_address(pid) or LOCAL_HOST)
-                alive, identity, owner = _api_identity(host, port)
+                alive, identity, owner = self._identity(host, port)
                 if not alive:
                     continue
                 # The API is the only authority for model and backend; the
@@ -272,8 +285,9 @@ class ServiceRegistry:
                 return
 
     def _scan(self) -> list:
-        """One service per network namespace; the API names it, the GPU table
-        attributes its cards, and processes only prove it exists."""
+        """One service per network namespace — per process where ``/proc`` is
+        absent, as on macOS.  Command lines name it, the API confirms the name,
+        the GPU table attributes its cards and processes only prove it exists."""
         entries: dict = {}
 
         def entry(key: str) -> dict:
@@ -297,7 +311,7 @@ class ServiceRegistry:
             item = entry(_pod_key(pid))
             item["pids"].add(pid)
             item["backend"] = item["backend"] or backend.key
-            item["model"] = item["model"] or parse_model(argv, backend)
+            item["model"] = _prefer_named(item["model"], parse_model(argv, backend))
             item["port"] = item["port"] or parse_port(argv, backend)
 
         for service in gpu_services(self._gpu_source):
@@ -307,7 +321,7 @@ class ServiceRegistry:
             item = entry(_pod_key(pid))
             item["gpu"] = True
             item["pids"].update(service.pids)
-            item["model"] = item["model"] or service.model
+            item["model"] = _prefer_named(item["model"], service.model)
             item["backend"] = item["backend"] or service.backend
 
         services = []
@@ -361,6 +375,9 @@ class ServiceRegistry:
                 merged[key] = service
             else:
                 existing.pids = tuple(sorted(set(existing.pids) | set(service.pids)))
+                # The launcher process often carries no ``--model`` at all, and
+                # it is seen first: let a sibling name the service.
+                existing.model = _prefer_named(existing.model, service.model)
 
         merged = {
             key: service for key, service in merged.items()
@@ -396,12 +413,12 @@ def _pod_key(pid: int) -> str:
         return "pid:%d" % pid
 
 
-def _candidate_ports(pid: int):
+def _candidate_ports(pid: int, source=None) -> list:
     """Service ports first, then the lowest non-ephemeral ones."""
     preferred = {8000, 8001, 8002, 8010, 8080, 9931, 11434, 30000, 30001}
-    listeners = netns_listeners(pid)
-    ordered = [entry for entry in listeners if entry[1] in preferred]
-    ordered += sorted((entry for entry in listeners if entry[1] < 32768
+    found = (source or _listening_ports)(pid)
+    ordered = [entry for entry in found if entry[1] in preferred]
+    ordered += sorted((entry for entry in found if entry[1] < 32768
                        and entry[1] not in preferred),
                       key=lambda entry: entry[1])
     return ordered
@@ -524,6 +541,53 @@ def netns_address(pid: int) -> str:
             if not address.startswith("127."):
                 return address
     return ""
+
+
+def _listening_ports(pid: int) -> list:
+    """Listening ``(ip, port)`` pairs of one process.
+
+    Linux reads the process' own network namespace from ``/proc``; macOS and
+    the other BSDs have no ``/proc``, so the sockets psutil reports for that
+    process are used instead (no root needed for your own user's servers).
+    """
+    pairs = netns_listeners(pid)
+    if pairs or os.path.isdir(PROC):
+        return pairs
+    return _host_listeners(pid)
+
+
+def _host_listeners(pid: int) -> list:
+    """``(ip, port)`` for the sockets one process listens on, host namespace."""
+    try:
+        process = psutil.Process(pid)
+        net_connections = getattr(process, "net_connections",
+                                  getattr(process, "connections", None))
+        connections = net_connections(kind="tcp") if net_connections else []
+    except (psutil.Error, OSError, TypeError):
+        return []
+    pairs = []
+    for connection in connections or []:
+        if connection.status != psutil.CONN_LISTEN:
+            continue
+        address = connection.laddr
+        ip = _normalise_ip(getattr(address, "ip", "") or "")
+        if ip:
+            pairs.append((ip, int(getattr(address, "port", 0) or 0)))
+    return pairs
+
+
+def _normalise_ip(ip: str) -> str:
+    """A host usable in ``host:port``; wildcards stay ``0.0.0.0``.
+
+    IPv6 literals would need brackets in a URL, so anything other than
+    loopback or IPv4 is reported as no listener at all.
+    """
+    ip = (ip or "").strip().lstrip("[").rstrip("]")
+    if ip in ("", "::", "0.0.0.0", "*"):
+        return "0.0.0.0"
+    if ip in ("::1", "localhost"):
+        return LOCAL_HOST
+    return "" if ":" in ip else ip
 
 
 def _api_probe(host: str, port: int, timeout: float = 1.2) -> bool:
