@@ -1,5 +1,24 @@
 # Changelog
 
+## 3.4.1 — 2026-12-06
+
+### Fixed
+
+- Model view: a service that only shows up on a later rescan — a server started
+  after the view was opened, or one that is being restarted or upgraded — is
+  polled as soon as it is listed. The feed used to be bound only on `6`,
+  `↑/↓`, `s` or `r`, so the detail card stayed `unverified · polling starts with
+  the selection` with `model -` and empty Decode/Context cards until a key was
+  pressed, even though the server was answering.
+- Model view on macOS: the `MODEL` column keeps the name instead of showing
+  `-`. Discovery groups processes by network namespace through
+  `/proc/<pid>/ns/net` and names a service through `/proc/<pid>/net/tcp`, and
+  neither exists on macOS, so the app-bundle launcher's `-` placeholder won
+  over the name its server process carried. Endpoints are now read from
+  psutil's socket table where `/proc` is absent, and a placeholder never beats a
+  real model name when one pod's rows are merged — so a Splash or oMLX server
+  started from the desktop app is named without a `--model` flag.
+
 ## 3.4.0 — 2026-11-28
 
 ### Added
