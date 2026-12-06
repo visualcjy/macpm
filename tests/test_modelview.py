@@ -7,7 +7,7 @@ import types
 import unittest
 
 from macpm.modelview import ModelView
-from macpm.modelfeed import ModelStats, RequestRow
+from macpm.modelfeed import ModelFeed, ModelStats, RequestRow
 from macpm.serviceregistry import Service
 
 
@@ -146,6 +146,42 @@ class RenderTests(unittest.TestCase):
         # A rescan reorders the list; the same endpoint stays selected.
         view._replace([llama(), vllm()])
         self.assertEqual(view.selected().backend, "llama.cpp")
+
+    def test_a_row_that_appears_later_is_polled_without_a_keypress(self):
+        """A server that starts (or restarts) after the first scan is polled."""
+        registry = FakeRegistry([])
+        feed = ModelFeed(clock=lambda: 0.0, fetcher=lambda service, key: ModelStats(
+            state="live", model="Qwen3-8B-Instruct", decode_tps=61.4))
+        view = ModelView(registry=registry, feed=feed, no_color=True)
+        view.prime()
+        self.assertIsNone(feed.snapshot())
+
+        registry.services = [vllm()]
+        view._last_scan = 0.0
+        view.sample()
+        feed._thread.join(2)
+
+        self.assertEqual(feed.snapshot().state, "live")
+        self.assertIn("61.4 tok/s", self.render(view))
+
+    def test_a_row_hidden_by_a_restart_is_polled_when_it_returns(self):
+        registry = FakeRegistry([vllm()])
+        feed = ModelFeed(clock=lambda: 0.0, fetcher=lambda service, key: ModelStats(
+            state="live", model="Qwen3-8B-Instruct"))
+        view = ModelView(registry=registry, feed=feed, no_color=True)
+        view.prime()
+
+        registry.services = []           # the backend is being upgraded
+        view.refresh()
+        self.assertEqual([], view.services)
+
+        # The periodic rescan, not a keypress, brings the row back.
+        registry.services = [vllm()]
+        view._last_scan = 0.0
+        view.sample()
+        feed._thread.join(2)
+
+        self.assertEqual(feed.snapshot().state, "live")
 
     def test_selected_row_shows_the_live_rate(self):
         stats = ModelStats(state="live", decode_tps=61.4)

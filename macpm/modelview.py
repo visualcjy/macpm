@@ -268,7 +268,6 @@ class ModelView:
         """Force a rescan (``r``)."""
         self._replace(self.registry.discover(force=True))
         self._last_scan = time.monotonic()
-        self.feed.select(self.selected())
 
     def cycle_sort(self) -> None:
         index = (_SORTS.index(self.sort) + 1) % len(_SORTS) if self.sort in _SORTS else 0
@@ -308,6 +307,10 @@ class ModelView:
                     self.index = position
                     break
         self._clamp()
+        # A row that only appeared on this scan (a server that just started, or
+        # one that is being restarted) must be polled at once, otherwise the
+        # detail card stays "unverified" until the next keypress.
+        self._sync_feed()
 
     def _clamp(self) -> None:
         count = len(self.services)
